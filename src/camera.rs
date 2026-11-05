@@ -564,7 +564,7 @@ mod backend {
             let device = Device::open(id)
                 .map_err(|error| format!("the camera could not be opened: {error}"))?;
             let chosen = super::choose_mode(&modes(&device, budget), budget, fps)
-                .ok_or_else(|| "the camera offers no picture format ZapFast reads".to_owned())?;
+                .ok_or_else(|| "the camera offers no picture format Samirapp reads".to_owned())?;
             let capture = device
                 .video_capture(PixFormat::new(
                     chosen.width,
@@ -580,7 +580,7 @@ mod backend {
                 height: granted.height(),
                 fps: chosen.fps,
                 pixel: pixel(granted.pixel_format())
-                    .ok_or_else(|| "the camera chose a format ZapFast does not read".to_owned())?,
+                    .ok_or_else(|| "the camera chose a format Samirapp does not read".to_owned())?,
             };
             let fps = match capture.set_frame_interval(Fract::new(1, fps.max(1))) {
                 Ok(interval) => rate(&interval),
@@ -721,7 +721,7 @@ mod backend {
         });
         match answered.recv_timeout(PERMISSION_WAIT) {
             Ok(true) => Ok(()),
-            Ok(false) => Err("macOS did not allow ZapFast to use the camera".to_owned()),
+            Ok(false) => Err("macOS did not allow Samirapp to use the camera".to_owned()),
             Err(_) => Err("macOS did not answer whether the camera may be used".to_owned()),
         }
     }
@@ -745,9 +745,56 @@ mod backend {
                 Ok(number) => CameraIndex::Index(number),
                 Err(_) => CameraIndex::String(id.to_owned()),
             };
-            let any = RequestedFormat::with_formats(RequestedFormatType::None, &READABLE);
-            let mut camera = nokhwa::Camera::new(index, any)
-                .map_err(|error| format!("the camera could not be opened: {error}"))?;
+            let requested_formats = [
+                RequestedFormat::with_formats(
+                    RequestedFormatType::Exact(CameraFormat::new(
+                        Resolution::new(1280, 720),
+                        FrameFormat::NV12,
+                        30,
+                    )),
+                    &[FrameFormat::NV12, FrameFormat::MJPEG, FrameFormat::RAWRGB],
+                ),
+                RequestedFormat::with_formats(
+                    RequestedFormatType::Closest(CameraFormat::new(
+                        Resolution::new(1280, 720),
+                        FrameFormat::NV12,
+                        30,
+                    )),
+                    &[FrameFormat::NV12, FrameFormat::MJPEG, FrameFormat::RAWRGB],
+                ),
+                RequestedFormat::with_formats(
+                    RequestedFormatType::AbsoluteHighestFrameRate,
+                    &[FrameFormat::NV12, FrameFormat::MJPEG, FrameFormat::RAWRGB],
+                ),
+                RequestedFormat::with_formats(
+                    RequestedFormatType::AbsoluteHighestResolution,
+                    &[FrameFormat::NV12, FrameFormat::MJPEG, FrameFormat::RAWRGB],
+                ),
+                RequestedFormat::with_formats(
+                    RequestedFormatType::HighestResolution(Resolution::new(1280, 720)),
+                    &[FrameFormat::NV12, FrameFormat::MJPEG, FrameFormat::RAWRGB],
+                ),
+                RequestedFormat::with_formats(RequestedFormatType::None, &READABLE),
+            ];
+
+            let mut camera = None;
+            let mut last_err = String::new();
+
+            for requested in requested_formats {
+                match nokhwa::Camera::new(index.clone(), requested) {
+                    Ok(cam) => {
+                        camera = Some(cam);
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = err.to_string();
+                    }
+                }
+            }
+
+            let mut camera = camera.ok_or_else(|| {
+                format!("the camera could not be opened: {last_err}")
+            })?;
             let modes: Vec<Mode> = camera
                 .compatible_camera_formats()
                 .map_err(|error| format!("the camera's formats could not be read: {error}"))?

@@ -82,8 +82,14 @@ use crate::privacy::{self, PrivacyChoice, PrivacyKind};
 const SYNC_QUIET: Duration = Duration::from_secs(20);
 /// Profile-picture cache lifetime.
 const AVATAR_FRESH: Duration = Duration::from_secs(24 * 60 * 60);
-/// Phone history-request timeout.
-const PHONE_PATIENCE: Duration = Duration::from_secs(30);
+/// Phone history-request timeout. iPhones routinely take half a minute or more
+/// to answer a history request, so a shorter wait reports silence that is only
+/// the phone being slow.
+const PHONE_PATIENCE: Duration = Duration::from_secs(90);
+/// How many times one chat may go unanswered before the reader is told. A
+/// single silence is usually a slow phone or a chunk the phone could not
+/// build; saying so on the first one is noise.
+const PHONE_SILENCES_BEFORE_WARNING: u8 = 2;
 /// Phone history-request batch size.
 const PHONE_BATCH: i32 = 50;
 /// `HistorySync.sync_type` for on-demand history responses.
@@ -778,9 +784,9 @@ impl Downloadable for PhoneSticker {
 fn device_name() -> String {
     let host = crate::util::hostname();
     if host.is_empty() {
-        "ZapFast".to_owned()
+        "Samirapp".to_owned()
     } else {
-        format!("ZapFast ({host})")
+        format!("Samirapp ({host})")
     }
 }
 
@@ -913,7 +919,7 @@ pub async fn run(
     let privacy_snapshot =
         !privacy_confirmed && archive.chats().is_ok_and(|chats| !chats.is_empty());
     // A new link receives the phone's favorites and its "Keep chats archived"
-    // with its first sync; only an archive filled before ZapFast followed
+    // with its first sync; only an archive filled before Samirapp followed
     // them needs them replayed.
     let replayed = [
         stickers::FAVORITES_RECOVERED,
@@ -955,7 +961,7 @@ pub async fn run(
             && archive
                 .set_meta(contact_names::FIRST_NAMES_RECOVERED, "complete")
                 .is_ok());
-    // Only stars synced before ZapFast followed them were consumed unseen.
+    // Only stars synced before Samirapp followed them were consumed unseen.
     let stars_recovered = archive
         .meta(star_recovery::STARS_RECOVERED)
         .ok()
@@ -1041,6 +1047,7 @@ pub async fn run(
         channel_list_generation: 0,
         pending_older: HashMap::new(),
         older_warned: HashSet::new(),
+        older_silences: HashMap::new(),
         pending_avatars: HashMap::new(),
         channel_pictures: Default::default(),
         sticker_fetches: HashSet::new(),
@@ -1318,13 +1325,13 @@ fn invite_error(error: &str) -> String {
 /// unconfirmed. A healthy sync answers well within this.
 const PRIVACY_GRACE: Duration = Duration::from_secs(10);
 
-/// How long ZapFast stays "available" after the window loses focus.
+/// How long Samirapp stays "available" after the window loses focus.
 const PRESENCE_LINGER: Duration = Duration::from_secs(10);
 
 /// The window owns every presence transition (#461). Left at the default
 /// `Automatic` policy, the client announces "available" whenever it connects
 /// or the push name syncs, so an account whose window sits in the tray still
-/// shows online and the phone holds back its own notifications. ZapFast
+/// shows online and the phone holds back its own notifications. Samirapp
 /// announces through `Command::SetOnline` instead.
 ///
 /// Public so the integration test in `tests/presence.rs` drives the same
@@ -1601,6 +1608,9 @@ struct Worker {
     /// Chats already told that the phone did not answer; cleared when the
     /// phone sends that chat's history or the link reconnects.
     older_warned: HashSet<ChatId>,
+    /// Consecutive unanswered history requests by chat, so one slow phone does
+    /// not raise the warning on its first silence.
+    older_silences: HashMap<ChatId, u8>,
     /// Deferred profile-picture requests and retry counts.
     pending_avatars: HashMap<(String, bool), u32>,
     /// Followed channels' pictures, which no profile-picture lookup finds.
@@ -1638,7 +1648,7 @@ struct Worker {
     favorites_pushing: bool,
     /// More favorite changes arrived while a push was running.
     favorites_again: bool,
-    /// The phone's favorites from before ZapFast followed them were replayed.
+    /// The phone's favorites from before Samirapp followed them were replayed.
     favorites_recovered: bool,
     /// That replay is running.
     favorites_recovering: bool,
@@ -1646,7 +1656,7 @@ struct Worker {
     first_names_recovered: bool,
     /// That replay is running.
     first_names_recovering: bool,
-    /// The phone's stars from before ZapFast followed them were replayed.
+    /// The phone's stars from before Samirapp followed them were replayed.
     stars_recovered: bool,
     /// That replay is running.
     stars_recovering: bool,
@@ -1904,7 +1914,7 @@ const PHONE_RANGE_LOOKBACK: usize = 20;
 
 /// The range WhatsApp checks before it archives or unarchives a chat on the
 /// phone: the chat's newest message. A phone left the chat in place when
-/// the change came without one. A row ZapFast invented (a local call entry,
+/// the change came without one. A row Samirapp invented (a local call entry,
 /// a disappearing-timer notice) was never sent under that id, so it gives its
 /// time but names no message, and a message without a time is treated as
 /// none.
@@ -4107,6 +4117,7 @@ impl Worker {
                 self.retry_message_removals();
                 // A new connection may reach a phone that was away before.
                 self.older_warned.clear();
+                self.older_silences.clear();
                 self.refresh_legacy_preferences();
                 self.retry_avatars();
                 self.pump_read_sync();
@@ -4227,7 +4238,7 @@ impl Worker {
             }
             E::ClientOutdated(_) => {
                 self.set_status(LinkStatus::Failed(
-                    "WhatsApp rejected this version of ZapFast. Update the app".to_owned(),
+                    "WhatsApp rejected this version of Samirapp. Update the app".to_owned(),
                 ));
             }
             E::Messages(batch) => {
@@ -6725,6 +6736,7 @@ impl Worker {
             if count > 0 {
                 // The phone answers for this chat again; a later silence is news.
                 self.older_warned.remove(&chat);
+                self.older_silences.remove(&chat);
             }
             match self.owner_of_answer(&chat, session) {
                 AnswerOwner::Pending => {
@@ -6742,6 +6754,14 @@ impl Worker {
                             silent: true,
                         });
                         continue;
+                    }
+                    if count == 0 {
+                        // The phone answered with nothing this computer can
+                        // show: stubs, or entries whose bodies it withheld.
+                        // Asking again from the same place returns the same
+                        // answer, so record that this chat has nothing older
+                        // on the phone instead of timing out on every scroll.
+                        let _ = self.archive.set_history_start(&chat);
                     }
                     let (before_time, before_id) = request.before;
                     match self
@@ -6773,9 +6793,15 @@ impl Worker {
                     // archived; tell the app to page again. A reader's
                     // request shows it, a background one stays quiet.
                     let late = self.late_older.remove(index);
+                    let background = late.as_ref().is_some_and(|late| late.background);
                     let silent = late.as_ref().is_none_or(|late| late.background);
-                    if late.is_some_and(|late| late.background) {
+                    if background {
                         self.prefetch.answered_late(&chat);
+                    }
+                    if count == 0 && !background {
+                        // As for an answer that arrives in time: a chunk with
+                        // nothing usable ends this chat's older history.
+                        let _ = self.archive.set_history_start(&chat);
                     }
                     self.emit(Event::OlderFetched { chat, more, silent });
                 }
@@ -6879,9 +6905,13 @@ impl Worker {
             });
             // A phone often leaves an automatic request for a short or empty
             // chat unanswered when it has nothing to add, so only a request
-            // the reader made reports the silence, once per chat; later
-            // retries back off quietly.
-            if explicit && self.older_warned.insert(chat) {
+            // the reader made reports the silence, once per chat and only
+            // after the phone has stayed quiet twice; one slow answer is not
+            // worth a message that then sits in the window.
+            let silences = self.older_silences.entry(chat.clone()).or_default();
+            *silences = silences.saturating_add(1);
+            let kept_quiet = *silences >= PHONE_SILENCES_BEFORE_WARNING;
+            if explicit && kept_quiet && self.older_warned.insert(chat) {
                 self.emit(Event::Error(
                     "Your phone did not send older messages. Check that it is online".to_owned(),
                 ));
@@ -7183,7 +7213,7 @@ impl Worker {
                 self.refuse_blocked(command);
                 return;
             }
-            let error = "This conversation is read-only in ZapFast".to_owned();
+            let error = "This conversation is read-only in Samirapp".to_owned();
             if matches!(&command, Command::CreatePoll { .. }) {
                 self.emit(Event::PollCreated {
                     chat: chat.clone(),
@@ -8313,7 +8343,7 @@ impl Worker {
                 let Some(client) = self.client.clone() else {
                     self.emit(Event::InvitePreview {
                         code,
-                        result: Err("ZapFast is not connected to WhatsApp".to_owned()),
+                        result: Err("Samirapp is not connected to WhatsApp".to_owned()),
                     });
                     return;
                 };
@@ -8342,7 +8372,7 @@ impl Worker {
                 let Some(client) = self.client.clone() else {
                     self.emit(Event::InviteJoined {
                         code,
-                        result: Err("ZapFast is not connected to WhatsApp".to_owned()),
+                        result: Err("Samirapp is not connected to WhatsApp".to_owned()),
                     });
                     return;
                 };
@@ -8634,7 +8664,7 @@ impl Worker {
                         // The phone has cleared it; say so rather than leave
                         // the messages here looking as if nothing happened.
                         self.emit(Event::Error(
-                            "The phone cleared this chat, but ZapFast could not clear it here"
+                            "The phone cleared this chat, but Samirapp could not clear it here"
                                 .to_owned(),
                         ));
                     }
@@ -9841,7 +9871,7 @@ impl Worker {
             self.emit_chat(&job.0);
             if !reported_read_only {
                 self.emit(Event::Error(
-                    "This conversation is read-only in ZapFast".to_owned(),
+                    "This conversation is read-only in Samirapp".to_owned(),
                 ));
                 reported_read_only = true;
             }
@@ -11323,7 +11353,7 @@ impl Worker {
             }
             Err(_) => {
                 self.emit(Event::Error(
-                    "WhatsApp accepted the deletion, but ZapFast could not remove its copy. Local cleanup is saved for restart or reconnect".to_owned(),
+                    "WhatsApp accepted the deletion, but Samirapp could not remove its copy. Local cleanup is saved for restart or reconnect".to_owned(),
                 ));
                 RemovalHere::Failed
             }
@@ -13460,9 +13490,52 @@ fn whatsapp_audio_mime(mime: &str) -> Option<&'static str> {
 /// inline, and WhatsApp drops a video message in another container (a
 /// QuickTime `.mov`, WebM, MKV, AVI) without telling either side, so the
 /// recipient gets nothing (#553). Those go as documents and arrive as the
-/// original file; ZapFast does not transcode.
+/// original file; Samirapp does not transcode.
 fn whatsapp_video_mime(mime: &str) -> bool {
     mime == "video/mp4"
+}
+
+#[cfg(target_os = "macos")]
+async fn transcode_video_macos(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    tokio::task::spawn_blocking(move || {
+        let temp_dir = std::env::temp_dir();
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let in_path = temp_dir.join(format!("wa_in_{id}.mov"));
+        let out_path = temp_dir.join(format!("wa_out_{id}.mp4"));
+
+        if std::fs::write(&in_path, &bytes).is_err() {
+            return None;
+        }
+
+        let status = std::process::Command::new("/usr/bin/avconvert")
+            .args([
+                "-s",
+                in_path.to_str()?,
+                "-o",
+                out_path.to_str()?,
+                "-p",
+                "Preset1280x720",
+                "--replace",
+            ])
+            .status()
+            .ok()?;
+
+        let _ = std::fs::remove_file(&in_path);
+
+        if status.success() {
+            let out_bytes = std::fs::read(&out_path).ok();
+            let _ = std::fs::remove_file(&out_path);
+            out_bytes
+        } else {
+            let _ = std::fs::remove_file(&out_path);
+            None
+        }
+    })
+    .await
+    .ok()?
 }
 
 /// Uploads a file and builds its message. Images are encoded as JPEG.
@@ -13520,9 +13593,40 @@ async fn prepare_media(
             file_name: None,
         });
     }
+    let is_video = whatsapp_video_mime(mime)
+        || matches!(
+            mime,
+            "video/quicktime" | "video/x-m4v" | "video/webm" | "video/3gpp" | "video/avi"
+        )
+        || file_name.map_or(false, |name| {
+            let lower = name.to_lowercase();
+            lower.ends_with(".mp4")
+                || lower.ends_with(".mov")
+                || lower.ends_with(".m4v")
+                || lower.ends_with(".webm")
+        });
+
+    #[cfg(target_os = "macos")]
+    let (bytes, mime_owned) = if is_video {
+        if let Some(transcoded) = transcode_video_macos(bytes.clone()).await {
+            (transcoded, "video/mp4".to_owned())
+        } else {
+            (bytes, "video/mp4".to_owned())
+        }
+    } else {
+        (bytes, mime.to_owned())
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let mime_owned = if is_video {
+        "video/mp4".to_owned()
+    } else {
+        mime.to_owned()
+    };
+
     let size = bytes.len() as u64;
-    let mime_owned = mime.to_owned();
-    if whatsapp_video_mime(mime) {
+
+    if is_video {
         // The picture, size, and length phones show before downloading it.
         // Reading a second of frames takes a moment, so off the runtime.
         let poster = {
@@ -13541,7 +13645,7 @@ async fn prepare_media(
         let upload = upload_media(client, bytes.clone(), MediaType::Video, uploading).await?;
         let mut message = video_message(upload, {
             let mut options = VideoOptions::default()
-                .with_mimetype(mime_owned.clone())
+                .with_mimetype("video/mp4".to_owned())
                 .with_gif_playback(gif);
             options.jpeg_thumbnail = thumbnail.clone();
             options.duration_seconds = seconds;
@@ -14631,7 +14735,7 @@ fn ensure_message_secret(raw: Vec<u8>, secret: Option<&[u8]>) -> Vec<u8> {
 /// The newest row the archive holds for a chat: the point the phone is asked to
 /// clear or delete through. Its range carries that time and no message id, so a
 /// timer notice's own time is as good as a message's, and running to it keeps
-/// nothing ZapFast filed for itself behind. An archive that cannot be read
+/// nothing Samirapp filed for itself behind. An archive that cannot be read
 /// yields no boundary at all, because a guessed one would clear the phone past
 /// messages this device never saw, and the dialog would say both sides matched.
 fn clear_boundary(read: crate::archive::Result<Vec<Message>>) -> Option<i64> {
@@ -17243,7 +17347,7 @@ mod tests {
         client
             .persistence_manager()
             .process_command(whatsapp_rust::store::commands::DeviceCommand::SetPushName(
-                "ZapFast".to_owned(),
+                "Samirapp".to_owned(),
             ))
             .await;
         worker.client = Some(client);
@@ -19854,7 +19958,7 @@ mod receipt_tests {
         assert_eq!(id, "allowed");
         assert_eq!(job.0, PEER);
         let errors = std::iter::from_fn(|| events.try_recv().ok())
-            .filter(|event| matches!(event, Event::Error(reason) if reason == "This conversation is read-only in ZapFast"))
+            .filter(|event| matches!(event, Event::Error(reason) if reason == "This conversation is read-only in Samirapp"))
             .count();
         assert_eq!(errors, 1, "skipped jobs report one error per advance");
         assert_eq!(
@@ -20104,6 +20208,7 @@ mod receipt_tests {
             channel_list_generation: 0,
             pending_older: HashMap::new(),
             older_warned: HashSet::new(),
+            older_silences: HashMap::new(),
             pending_avatars: HashMap::new(),
             channel_pictures: Default::default(),
             sticker_fetches: HashSet::new(),
@@ -22921,7 +23026,7 @@ mod receipt_tests {
         assert_eq!(newest.id, "theirs");
     }
 
-    /// The archive range names no id ZapFast invented: a timer notice gives
+    /// The archive range names no id Samirapp invented: a timer notice gives
     /// its time, like a local call entry, but no message key.
     #[test]
     fn archive_range_leaves_timer_notices_out() {
@@ -23078,7 +23183,7 @@ mod receipt_tests {
         let archived = |worker: &Worker| worker.archive.chat(PEER).unwrap().unwrap().archived;
         worker.store_message(incoming("before", 100), None, None);
         worker.archive.set_archived_at(PEER, true, 200_000).unwrap();
-        // Kept archived, the default, as ZapFast always behaved.
+        // Kept archived, the default, as Samirapp always behaved.
         worker.store_message(incoming("kept", 300), None, None);
         assert!(archived(&worker));
 
@@ -27297,9 +27402,18 @@ mod older_history_tests {
         assert!(worker.pending_older.is_empty());
     }
 
+    /// One unanswered request is usually a phone that is only slow, so the
+    /// reader hears about silence on the second one, and once per chat after
+    /// that until the phone answers.
     #[test]
     fn a_reader_request_warns_once_until_the_phone_answers() {
         let (mut worker, events, _, _) = receipt_tests::worker();
+        waiting(&mut worker, true);
+        worker.expire_older_requests();
+        let first = drain(&events);
+        assert_eq!(silences(&first), [false], "the view learns the fetch ended");
+        assert_eq!(warnings(&first), 0, "one slow phone is not news");
+
         waiting(&mut worker, true);
         worker.expire_older_requests();
         assert_eq!(warnings(&drain(&events)), 1);
@@ -27314,6 +27428,9 @@ mod older_history_tests {
         drain(&events);
         waiting(&mut worker, true);
         worker.expire_older_requests();
+        assert_eq!(warnings(&drain(&events)), 0, "the count started over");
+        waiting(&mut worker, true);
+        worker.expire_older_requests();
         assert_eq!(warnings(&drain(&events)), 1);
     }
 
@@ -27323,6 +27440,9 @@ mod older_history_tests {
         waiting(&mut worker, false);
         worker.fetch_older(CHAT.to_owned(), true, false);
         assert!(worker.pending_older[CHAT].explicit);
+        worker.expire_older_requests();
+        assert_eq!(warnings(&drain(&events)), 0, "one slow phone is not news");
+        waiting(&mut worker, true);
         worker.expire_older_requests();
         assert_eq!(warnings(&drain(&events)), 1);
     }
